@@ -6,7 +6,7 @@ import argparse
 import logging
 from typing import Optional, Dict, List, Union, Any, Tuple, Set
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from dotenv import load_dotenv
 import requests
 from urllib.parse import urlencode, quote
@@ -118,6 +118,9 @@ class JenkinsConfig:
 
 # Retryable HTTP status codes and exceptions
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+# A POST may already have started a build, so only replay it when Jenkins cannot have accepted it
+POST_RETRYABLE_STATUS_CODES = {429, 503}
+POST_RETRYABLE_EXCEPTIONS = (requests.exceptions.ConnectTimeout,)
 RETRYABLE_EXCEPTIONS = (
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout, 
@@ -183,7 +186,7 @@ def create_error_response(error: Union[Exception, JenkinsError],
         if error.details:
             response["details"] = error.details
     elif isinstance(error, requests.exceptions.HTTPError):
-        status_code = error.response.status_code if error.response else "Unknown"
+        status_code = error.response.status_code if error.response is not None else "Unknown"
         
         if status_code == 404:
             response = {
@@ -301,6 +304,10 @@ def with_retry(max_retries: int = DEFAULT_MAX_RETRIES,
             context = args[2] if len(args) >= 3 and isinstance(args[2], dict) else {'request_id': 'N/A'}
             request_id = context.get('request_id', 'N/A')
             
+            is_post = bool(args) and args[0] == "POST"
+            status_codes = retryable_status_codes & POST_RETRYABLE_STATUS_CODES if is_post else retryable_status_codes
+            exceptions = POST_RETRYABLE_EXCEPTIONS if is_post else retryable_exceptions
+            
             last_exception = None
             
             for attempt in range(max_retries + 1):
@@ -316,7 +323,7 @@ def with_retry(max_retries: int = DEFAULT_MAX_RETRIES,
                     # Check if this HTTP error is retryable
                     if (hasattr(e, 'response') and 
                         e.response is not None and 
-                        e.response.status_code in retryable_status_codes):
+                        e.response.status_code in status_codes):
                         
                         last_exception = e
                         if attempt < max_retries:
@@ -333,7 +340,7 @@ def with_retry(max_retries: int = DEFAULT_MAX_RETRIES,
                     # Non-retryable HTTP error, re-raise immediately
                     raise
                     
-                except retryable_exceptions as e:
+                except exceptions as e:
                     last_exception = e
                     if attempt < max_retries:
                         delay = min(base_delay * (backoff_multiplier ** attempt), max_delay)
@@ -408,10 +415,10 @@ def process_jenkins_parameters(params: Dict[str, Any], context: Dict[str, Any]) 
     for key, value in params.items():
         if isinstance(value, list):
             processed_params[key] = ','.join(str(v) for v in value)
-            logger.info(f"[{context['request_id']}] Processed multiselect parameter '{key}': {value} -> '{processed_params[key]}'")
+            logger.info(f"[{context['request_id']}] Processed multiselect parameter '{key}'")
         elif isinstance(value, bool):
             processed_params[key] = str(value).lower()
-            logger.info(f"[{context['request_id']}] Processed boolean parameter '{key}': {value} -> '{processed_params[key]}'")
+            logger.info(f"[{context['request_id']}] Processed boolean parameter '{key}'")
         else:
             processed_params[key] = str(value)
     
@@ -536,12 +543,13 @@ class JenkinsCacheManager:
     def invalidate_job_caches(self, job_name: str):
         """Invalidate caches related to a specific job."""
         with self._lock:
-            # Remove job-specific entries from caches
+            # Remove job-specific entries from caches (keys are "<kind>_<job>_<build number or auto_search>")
+            key_pattern = re.compile(rf"(job_info|build_status|pipeline_status|artifacts)_{re.escape(job_name)}_(True|False|\d+)")
             keys_to_remove = []
             
             for cache in [self.static_cache, self.semi_static_cache, self.dynamic_cache, self.short_cache]:
                 for key in list(cache.keys()):
-                    if isinstance(key, tuple) and len(key) > 0 and str(key[0]) == job_name:
+                    if key_pattern.fullmatch(key):
                         keys_to_remove.append((cache, key))
             
             for cache, key in keys_to_remove:
@@ -602,9 +610,11 @@ def cached_request(cache_type: str = 'dynamic', key_func=None):
             except KeyError:
                 # Cache miss, execute function and cache result
                 result = func(*args, **kwargs)
-                cache[key] = result
+                # Failures and "not found" answers must not outlive the condition that caused them
+                if not (isinstance(result, dict) and ("error" in result or result.get("success") is False)):
+                    cache[key] = result
                 cache_manager.stats['misses'] += 1
-                logger.debug(f"Cache miss for {func.__name__} with key {key}, result cached")
+                logger.debug(f"Cache miss for {func.__name__} with key {key}, result fetched")
                 return result
         
         return wrapper
@@ -921,6 +931,7 @@ def jenkins_request_nested(method, job_path, endpoint_suffix, context: Dict[str,
             logger.info(f"[{request_id}] Added CSRF crumb to {method} request")
     
     kwargs['headers'] = headers
+    kwargs.setdefault('timeout', JenkinsConfig.DEFAULT_TIMEOUT)
     
     logger.info(f"[{request_id}] Making nested Jenkins API request: {method} {url}")
     try:
@@ -952,6 +963,7 @@ def jenkins_request(method, endpoint, context: Dict[str, Any], is_job_specific: 
             logger.info(f"[{request_id}] Added CSRF crumb to {method} request")
     
     kwargs['headers'] = headers
+    kwargs.setdefault('timeout', JenkinsConfig.DEFAULT_TIMEOUT)
     
     logger.info(f"[{request_id}] Making Jenkins API request: {method} {url}")
     try:
@@ -1028,11 +1040,12 @@ def trigger_job(job_name: str, params: Optional[Dict[str, Any]] = None) -> Trigg
         params: Job parameters. For multiselect parameters, pass as a list.
     """
     context = get_request_context()
-    logger.info(f"[{context['request_id']}] Received request to trigger job: '{job_name}' with params: {params}")
+    logger.info(f"[{context['request_id']}] Received request to trigger job: '{job_name}' with params: {list(params or {})}")
     
     try:
-        jenkins_params = params.get('args', {}).get('params', params) if params else None
-        logger.info(f"[{context['request_id']}] Extracted Jenkins params: {jenkins_params}")
+        wrapped = params.get('args') if params else None
+        jenkins_params = wrapped.get('params', params) if isinstance(wrapped, dict) else params
+        logger.info(f"[{context['request_id']}] Extracted Jenkins params: {list(jenkins_params) if isinstance(jenkins_params, dict) else type(jenkins_params).__name__}")
 
         processed_params = None
         
@@ -1043,7 +1056,7 @@ def trigger_job(job_name: str, params: Optional[Dict[str, Any]] = None) -> Trigg
                 processed_params = process_jenkins_parameters(jenkins_params, context)
                 headers = {"Content-Type": "application/x-www-form-urlencoded"}
                 encoded_params = urlencode(processed_params)
-                logger.info(f"[{context['request_id']}] Triggering nested job '{job_name}' with processed params: {processed_params}")
+                logger.info(f"[{context['request_id']}] Triggering nested job '{job_name}' with processed params: {list(processed_params)}")
                 resp = jenkins_request_nested("POST", job_name, "buildWithParameters", context, data=encoded_params, headers=headers)
             else:
                 logger.info(f"[{context['request_id']}] Triggering nested job '{job_name}' without parameters")
@@ -1052,13 +1065,13 @@ def trigger_job(job_name: str, params: Optional[Dict[str, Any]] = None) -> Trigg
             # Handle simple job name (legacy behavior)
             if jenkins_params:
                 processed_params = process_jenkins_parameters(jenkins_params, context)
-                build_url = f"{job_name}/buildWithParameters"
+                build_url = f"{quote(job_name, safe='')}/buildWithParameters"
                 headers = {"Content-Type": "application/x-www-form-urlencoded"}
                 encoded_params = urlencode(processed_params)
-                logger.info(f"[{context['request_id']}] Triggering job '{job_name}' with processed params: {processed_params}")
+                logger.info(f"[{context['request_id']}] Triggering job '{job_name}' with processed params: {list(processed_params)}")
                 resp = jenkins_request("POST", build_url, context, data=encoded_params, headers=headers)
             else:
-                build_url = f"{job_name}/build"
+                build_url = f"{quote(job_name, safe='')}/build"
                 logger.info(f"[{context['request_id']}] Triggering job '{job_name}' without parameters")
                 resp = jenkins_request("POST", build_url, context)
 
@@ -1112,7 +1125,7 @@ def get_job_info(job_name: str, auto_search: bool = True) -> Dict[str, Any]:
             if '/' in job_name:
                 resp = jenkins_request_nested("GET", job_name, "api/json", context)
             else:
-                endpoint = f"{job_name}/api/json"
+                endpoint = f"{quote(job_name, safe='')}/api/json"
                 resp = jenkins_request("GET", endpoint, context)
             
             data = resp.json()
@@ -1125,7 +1138,7 @@ def get_job_info(job_name: str, auto_search: bool = True) -> Dict[str, Any]:
                     parameters.append(JobParameter(
                         name=param_def.get("name", ""),
                         type=param_def.get("type", "unknown"),
-                        default_value=param_def.get("defaultParameterValue", {}).get("value"),
+                        default_value=(param_def.get("defaultParameterValue") or {}).get("value"),
                         description=param_def.get("description", ""),
                         choices=param_def.get("choices")
                     ))
@@ -1212,12 +1225,12 @@ def get_build_status(job_name: str, build_number: int) -> BuildStatusResponse:
         if '/' in job_name:
             resp = jenkins_request_nested("GET", job_name, f"{build_number}/api/json", context)
         else:
-            endpoint = f"{job_name}/{build_number}/api/json"
+            endpoint = f"{quote(job_name, safe='')}/{build_number}/api/json"
             resp = jenkins_request("GET", endpoint, context)
         
         data = resp.json()
         
-        status = data.get("result", "BUILDING" if data.get("building") else "UNKNOWN")
+        status = data.get("result") or ("BUILDING" if data.get("building") else "UNKNOWN")
         
         logger.info(f"[{context['request_id']}] Status for '{job_name}' #{build_number} is '{status}'")
         
@@ -1255,7 +1268,7 @@ def get_console_log(job_name: str, build_number: int, start: int = 0) -> Console
         if '/' in job_name:
             resp = jenkins_request_nested("GET", job_name, f"{build_number}/logText/progressiveText", context, params={"start": start})
         else:
-            endpoint = f"{job_name}/{build_number}/logText/progressiveText"
+            endpoint = f"{quote(job_name, safe='')}/{build_number}/logText/progressiveText"
             resp = jenkins_request("GET", endpoint, context, params={"start": start})
         
         has_more = resp.headers.get("X-More-Data", "false").lower() == "true"
@@ -1771,7 +1784,7 @@ def server_info() -> Dict[str, Any]:
         resp = jenkins_request("GET", "api/json", context, is_job_specific=False)
         data = resp.json()
         info = {
-            "version": data.get("jenkinsVersion"),
+            "version": resp.headers.get("X-Jenkins") or data.get("jenkinsVersion"),
             "url": JenkinsConfig.URL
         }
         logger.info(f"[{context['request_id']}] Jenkins version: {info['version']}")
@@ -1904,7 +1917,7 @@ def get_pipeline_status(job_name: str, build_number: int) -> Dict[str, Any]:
         }
 
 @mcp.tool()
-@cached_request(cache_type='permanent', key_func=lambda job_name, build_number: f"artifacts_{job_name}_{build_number}")
+@cached_request(cache_type='dynamic', key_func=lambda job_name, build_number: f"artifacts_{job_name}_{build_number}")
 def list_build_artifacts(job_name: str, build_number: int) -> Dict[str, Any]:
     """
     List all artifacts for a specific Jenkins build.
@@ -1945,11 +1958,11 @@ def list_build_artifacts(job_name: str, build_number: int) -> Dict[str, Any]:
         
         for artifact_data in jenkins_artifacts:
             filename = artifact_data.get("fileName", "unknown")
-            display_path = artifact_data.get("displayPath", filename)
+            display_path = artifact_data.get("displayPath") or filename
             relative_path = artifact_data.get("relativePath", filename)
             
             # Build download URL
-            download_url = f"{JenkinsConfig.URL}/job/{quote(job_name, safe='')}/{build_number}/artifact/{quote(relative_path, safe='')}"
+            download_url = f"{JenkinsConfig.URL}/job/{'/job/'.join(quote(part, safe='') for part in job_name.split('/'))}/{build_number}/artifact/{quote(relative_path)}"
             
             # Try to get file size from Jenkins (if available)
             file_size = None
@@ -1959,7 +1972,7 @@ def list_build_artifacts(job_name: str, build_number: int) -> Dict[str, Any]:
                     file_size = artifact_data["size"]
                 else:
                     # Try to get size via HEAD request
-                    head_resp = jenkins_request_nested("HEAD", job_name, f"{build_number}/artifact/{relative_path}", context)
+                    head_resp = jenkins_request_nested("HEAD", job_name, f"{build_number}/artifact/{quote(relative_path)}", context)
                     if "content-length" in head_resp.headers:
                         file_size = int(head_resp.headers["content-length"])
             except Exception:
@@ -2061,7 +2074,7 @@ def download_build_artifact(job_name: str, build_number: int, artifact_path: str
             }
         
         # Download the artifact
-        artifact_resp = jenkins_request_nested("GET", job_name, f"{build_number}/artifact/{target_artifact['relative_path']}", context)
+        artifact_resp = jenkins_request_nested("GET", job_name, f"{build_number}/artifact/{quote(target_artifact['relative_path'])}", context, stream=True)
         
         # Check response size
         content_length = artifact_resp.headers.get('content-length')
@@ -2147,12 +2160,9 @@ def search_build_artifacts(job_name: str, pattern: str, max_builds: int = Jenkin
     
     try:
         # Get job information to find recent builds
-        job_info_resp = get_job_info(job_name, auto_search=False)
-        if "error" in job_info_resp:
-            return job_info_resp
-        
-        job_data = job_info_resp["result"]
-        builds = job_data.get("builds", [])[:max_builds]
+        job_resp = jenkins_request_nested("GET", job_name, "api/json", context,
+                                          params={"tree": "builds[number,result,timestamp]"})
+        builds = job_resp.json().get("builds", [])[:max_builds]
         
         if not builds:
             return {
@@ -2274,6 +2284,14 @@ def batch_trigger_jobs(operations: List[Dict[str, Any]],
                 else:
                     batch_op = op
                 batch_ops.append(batch_op)
+            except ValidationError as e:
+                # str(e) would include the input, and so parameter values
+                problems = "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors(include_input=False))
+                return create_error_response(
+                    JenkinsValidationError(f"Invalid operation at index {i}: {problems}"),
+                    context,
+                    "batch job validation"
+                )
             except Exception as e:
                 return create_error_response(
                     JenkinsValidationError(f"Invalid operation at index {i}: {str(e)}"),
@@ -2302,23 +2320,13 @@ def batch_trigger_jobs(operations: List[Dict[str, Any]],
                 
                 execution_time = time.time() - job_start_time
                 
-                if "error" in response:
-                    return BatchJobResult(
-                        job_name=batch_op.job_name,
-                        success=False,
-                        error=response["error"],
-                        execution_time=execution_time,
-                        timestamp=int(time.time() * 1000)
-                    )
-                else:
-                    return BatchJobResult(
-                        job_name=batch_op.job_name,
-                        success=True,
-                        queue_url=response.get("queue_url"),
-                        build_number=response.get("build_number"),
-                        execution_time=execution_time,
-                        timestamp=int(time.time() * 1000)
-                    )
+                return BatchJobResult(
+                    job_name=batch_op.job_name,
+                    success=True,
+                    queue_url=response.queue_url,
+                    execution_time=execution_time,
+                    timestamp=int(time.time() * 1000)
+                )
                     
             except Exception as e:
                 execution_time = time.time() - job_start_time
@@ -2338,6 +2346,8 @@ def batch_trigger_jobs(operations: List[Dict[str, Any]],
             # Collect results as they complete
             for future in as_completed(future_to_op):
                 batch_op = future_to_op[future]
+                if future.cancelled():
+                    continue
                 try:
                     result = future.result()
                     results.append(result)
@@ -2351,12 +2361,10 @@ def batch_trigger_jobs(operations: List[Dict[str, Any]],
                         
                         if fail_fast:
                             logger.info(f"[{context['request_id']}] Stopping batch operation due to fail_fast=True")
-                            # Cancel remaining futures
+                            # Cancel jobs that have not started; ones already in flight are still collected
                             for remaining_future in future_to_op:
-                                if not remaining_future.done():
-                                    remaining_future.cancel()
+                                if not remaining_future.cancelled() and remaining_future.cancel():
                                     skipped += 1
-                            break
                             
                 except Exception as e:
                     failed += 1
