@@ -434,6 +434,8 @@ With jitter (0.1-0.9x) to prevent thundering herd
 - Connection timeouts
 - Network errors
 
+POST requests (job triggers) are retried only on HTTP 429, HTTP 503 and connect timeouts, so an accepted trigger is not replayed.
+
 ### Error Handling
 
 All errors include:
